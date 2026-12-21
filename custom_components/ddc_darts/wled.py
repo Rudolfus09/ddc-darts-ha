@@ -85,12 +85,19 @@ def layout_preset(presets: dict) -> tuple[str | None, list[dict]]:
     return None, []
 
 
+def clean_host(host: str) -> str:
+    """Adresse wie eingetippt bereinigen: „http://192.168.1.50/“ → „192.168.1.50“."""
+    h = (host or "").strip()
+    h = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", h)
+    return h.split("/", 1)[0].strip()
+
+
 class WledClient:
     """JSON-API von WLED über eine aiohttp-Sitzung (in HA: async_get_clientsession)."""
 
     def __init__(self, session, host: str):
         self._session = session
-        self.host = host
+        self.host = clean_host(host)
 
     @property
     def base(self) -> str:

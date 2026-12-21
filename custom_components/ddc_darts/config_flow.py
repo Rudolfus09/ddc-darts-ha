@@ -2,6 +2,7 @@ import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
+from .wled import clean_host
 from .const import DOMAIN, DEFAULT_API_URL, VERSION as INTEGRATION_VERSION, CONF_TOKEN, CONF_LIGHTS, CONF_WLED_HOST, CONF_IDLE_PRESET, CONF_ANGLE_OFFSET
 
 
@@ -81,6 +82,7 @@ class DDCDartsOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input=None):
         if user_input is not None:
+            user_input = {**user_input, CONF_WLED_HOST: clean_host(user_input.get(CONF_WLED_HOST, ""))}
             return self.async_create_entry(data=user_input)
 
         current = self._config_entry.options

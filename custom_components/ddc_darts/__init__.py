@@ -14,6 +14,7 @@ from .const import (
     STREAM_INFO_URL,
 )
 from .band import Band
+from .wled import clean_host
 from .coordinator import DDRDartsCoordinator
 from .light_controller import LightController
 from .stream import StreamClient
@@ -33,7 +34,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     controller = LightController(hass, lights)
 
     # LED-Band an der Scheibe (WLED), optional.
-    host = (entry.options.get(CONF_WLED_HOST) or "").strip()
+    host = clean_host(entry.options.get(CONF_WLED_HOST) or "")
     band = None
     if host:
         band = Band(session, host, entry.options.get(CONF_IDLE_PRESET, 0), entry.options.get(CONF_ANGLE_OFFSET, 0.0))
