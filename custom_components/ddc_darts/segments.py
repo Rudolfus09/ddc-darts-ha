@@ -134,13 +134,13 @@ class SegmentRenderer:
 
     def _layer(self, op: str, cmd: dict, t: float) -> _Layer | None:
         if op == "calibrate":
-            segs = [self._pixels_seg(self.board.calibration())]
+            segs = self._pixels_segs(self.board.calibration())
             return _Layer({"layer": "calibrate"}, t, t + 60.0, segs)
         if op == "pixels":
             start = int(cmd.get("start", 0))
             pix = [(start + i, to_rgb(c)) for i, c in enumerate(cmd.get("colors", []))]
             ms = cmd.get("ms")
-            return _Layer(cmd, t, t + ms / 1000.0 if ms else None, [self._pixels_seg(pix)]) if pix else None
+            return _Layer(cmd, t, t + ms / 1000.0 if ms else None, self._pixels_segs(pix)) if pix else None
 
         color = to_rgb(cmd["color"])
         runs = self.board.resolve_runs(cmd.get("target"))
@@ -166,20 +166,31 @@ class SegmentRenderer:
                     sx, ix = scan_params(ms, width, b - a)
                     segs.append(self._seg(a, b, rev, color, FX_SCAN, sx, ix))
                 else:
-                    # Schweif: breiter = langsamer ausblenden
-                    segs.append(self._seg(a, b, rev, color, FX_LIGHTHOUSE, lighthouse_speed(ms), _clamp(255 - 12 * width, 30, 250)))
+                    # Nur der Punkt (Phil, 2026-12-21); Schweif erst ab width > 3: breiter = langsamer ausblenden
+                    segs.append(self._seg(a, b, rev, color, FX_LIGHTHOUSE, lighthouse_speed(ms), 255 if width <= 3 else _clamp(255 - 12 * (width - 3), 30, 254)))
         return _Layer(cmd, t, end, segs)
 
-    def _pixels_seg(self, pix: list[tuple[int, RGB]]) -> dict:
-        lo = min(l for l, _ in pix)
-        hi = max(l for l, _ in pix) + 1
-        cols = ["000000"] * (hi - lo)
+    def _pixels_segs(self, pix: list[tuple[int, RGB]]) -> list[dict]:
+        """Einzelne LEDs als Segmente je gleichfarbigem Bereich (WLEDs „i“ fror schwarz ein, Test
+        2026-12-21). Später gesetzte LEDs überschreiben frühere; mehr als 31 Bereiche fallen weg."""
+        colors: dict[int, RGB] = {}
         for led, c in pix:
-            cols[led - lo] = _hex(c)
-        seg = self._seg(lo, hi, False, (0, 0, 0))
-        seg["i"] = cols
-        seg["frz"] = True
-        return seg
+            colors[led] = c
+        segs: list[dict] = []
+        start = prev = None
+        cur: RGB | None = None
+        for led in sorted(colors):
+            c = colors[led]
+            if start is not None and led == prev + 1 and c == cur:
+                prev = led
+                continue
+            if start is not None:
+                segs.append(self._seg(start, prev + 1, False, cur))
+            start = prev = led
+            cur = c
+        if start is not None:
+            segs.append(self._seg(start, prev + 1, False, cur))
+        return segs[: MAX_SEGMENTS - 1]
 
     # ── an WLED ──────────────────────────────────────────────────────────────────────
 
