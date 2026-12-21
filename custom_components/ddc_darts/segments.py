@@ -115,7 +115,7 @@ class SegmentRenderer:
                 elif op == "remove":
                     self.layers = [l for l in self.layers if l.id != cmd.get("layer")]
                 elif op == "brightness":
-                    self.brightness = _clamp(cmd.get("value", 255))
+                    self.brightness = _clamp(cmd.get("value", 255), 1, 255)
                 elif op in ("fill", "flash", "sweep", "pixels", "calibrate"):
                     layer = self._layer(op, cmd, t)
                     if layer:
@@ -128,6 +128,10 @@ class SegmentRenderer:
                 _LOGGER.warning("DDC Darts: Lichtbefehl %s fehlerhaft: %s", op, err)
         if go_idle:
             await self.release()
+        elif all(c.get("op") == "brightness" for c in cmds):
+            # Nur Helligkeit: direkt setzen, ohne das Band zu übernehmen (Ruhelicht bleibt stehen).
+            if self.brightness is not None:
+                await self._post({"on": True, "bri": self.brightness})
         else:
             await self._push()
 
@@ -277,6 +281,8 @@ class SegmentRenderer:
         if not self.active:
             if self.idle_preset > 0:
                 await self._post({"ps": self.idle_preset})
+                if self.brightness is not None:
+                    await self._post({"bri": self.brightness})
             return
         self.active = False
         async with self._lock:
@@ -292,6 +298,9 @@ class SegmentRenderer:
                 body = {"on": False, "seg": [seg0] + [{"id": i, "stop": 0} for i in range(1, self._sent_segments)]}
             self._sent_segments = 0
             await self._post(body)
+            if self.brightness is not None:
+                # Das Ruhe-Preset bringt seine eigene Helligkeit mit — die eingestellte gilt weiter.
+                await self._post({"bri": self.brightness})
 
     async def stop(self) -> None:
         if self._timer and not self._timer.done():
