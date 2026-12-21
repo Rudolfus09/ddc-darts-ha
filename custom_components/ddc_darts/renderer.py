@@ -79,8 +79,15 @@ class Layer:
             p = (dt % dur) / dur
             if self.cmd.get("bounce") and k % 2 == 1:
                 p = 1.0 - p
-            head = int(round(p * (n - width)))
-            _paint(frame, self.leds[head : head + width], self.color)
+            # Geglättet: Der Block steht auch zwischen zwei LEDs, die Ränder leuchten anteilig —
+            # so wirkt die Bewegung weich, auch wenn nicht jedes Bild am Band ankommt.
+            head = p * (n - width)
+            first = int(head)
+            for j in range(first, min(n, first + width + 1)):
+                cover = min(j + 1, head + width) - max(j, head)
+                if cover > 0:
+                    r, g, b = self.color
+                    _set(frame, self.leds[j], (int(r * cover), int(g * cover), int(b * cover)))
 
 
 def _set(frame: bytearray, led: int, c: RGB) -> None:

@@ -1,0 +1,267 @@
+"""Lichtbefehle → WLED-Segmente mit WLED-eigenen Effekten (ohne Home-Assistant-Abhängigkeiten).
+
+Bewegung und Blinken rechnet WLED selbst (läuft flüssig, auch bei schwachem WLAN); die
+Integration legt nur pixelgenaue Bereiche als Segmente an:
+  Segment 0     = Hintergrund über das ganze Band (dunkel, solange DDC das Band führt),
+  Segment 1 …   = je Ebene ein oder mehrere Bereiche (höhere Nummer liegt oben).
+fill → „Solid“, flash → „Blink“, sweep → „Lighthouse“ (eine Richtung, im Kreis) bzw. „Scan“
+(bounce: hin und her), pixels/calibrate → einzelne LEDs („i“, eingefroren).
+Zeitlich begrenzte Ebenen entfernt ein Zeitgeber wieder.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Callable
+
+from .board_map import BoardMap
+
+_LOGGER = logging.getLogger(__name__)
+
+FX_SOLID, FX_BLINK, FX_SCAN, FX_LIGHTHOUSE = 0, 1, 10, 41
+PAL_COLOR1 = 2  # Palette „* Color 1“: Effekte nehmen genau die Segmentfarbe
+MAX_SEGMENTS = 32
+AUTO_IDLE_S = 15 * 60
+_COPY_KEYS = ("id", "start", "stop", "grp", "spc", "of", "on", "frz", "bri", "cct", "col", "fx", "sx", "ix", "pal", "c1", "c2", "c3", "sel", "rev", "mi", "o1", "o2", "o3", "si", "m12", "n")
+
+RGB = tuple[int, int, int]
+
+
+def to_rgb(c) -> RGB:
+    if isinstance(c, str):
+        c = c.lstrip("#")
+        return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+    r, g, b = c
+    return (int(r), int(g), int(b))
+
+
+def _hex(c: RGB) -> str:
+    return "%02X%02X%02X" % c
+
+
+def _clamp(v: float, lo: int = 0, hi: int = 255) -> int:
+    return max(lo, min(hi, int(round(v))))
+
+
+def blink_params(on_ms: int, off_ms: int) -> tuple[int, int]:
+    """WLED „Blink“: Zyklus ≈ (255 − Tempo) · 20 ms (+ 2 Bilder), Anteil an = Intensität/256."""
+    period = max(60, on_ms + off_ms)
+    return _clamp(255 - (period - 50) / 20), _clamp(256 * on_ms / period, 1, 255)
+
+
+def lighthouse_speed(round_ms: int) -> int:
+    """WLED „Lighthouse“: eine Runde dauert 65536 / ((Tempo >> 2) + 1) ms."""
+    return _clamp(4 * (65536 / max(1, round_ms) - 1))
+
+
+def scan_params(pass_ms: int, width: int, length: int) -> tuple[int, int]:
+    """WLED „Scan“: Hin und zurück dauert 750 + (255 − Tempo) · 150 ms; Breite = 1 + Intensität·Länge/512."""
+    sx = _clamp(255 - (2 * pass_ms - 750) / 150)
+    ix = _clamp((max(1, width) - 1) * 512 / max(1, length))
+    return sx, ix
+
+
+class _Layer:
+    def __init__(self, cmd: dict, t: float, end: float | None, segs: list[dict]):
+        self.id = cmd.get("layer")
+        self.end = end
+        self.segs = segs
+
+
+class SegmentRenderer:
+    """`post(body)` schickt JSON an /json/state, `get_state()` liest es (beides async)."""
+
+    def __init__(self, board: BoardMap, post, get_state, idle_preset: int = 0, clock: Callable[[], float] = time.monotonic):
+        self.board = board
+        self._post = post
+        self._get_state = get_state
+        self.idle_preset = int(idle_preset or 0)
+        self._clock = clock
+        self.layers: list[_Layer] = []
+        self.active = False
+        self.brightness: int | None = None
+        self._saved: dict | None = None
+        self._sent_segments = 0
+        self._lock = asyncio.Lock()
+        self._timer: asyncio.Task | None = None
+        self._last_cmd = 0.0
+
+    def set_board(self, board: BoardMap) -> None:
+        self.board = board
+
+    # ── Befehle ──────────────────────────────────────────────────────────────────────
+
+    async def apply(self, cmds: list[dict]) -> None:
+        t = self._clock()
+        self._last_cmd = t
+        go_idle = False
+        for cmd in cmds:
+            op = cmd.get("op")
+            try:
+                if op == "idle":
+                    go_idle = True
+                    continue
+                go_idle = False
+                if op == "clear":
+                    self.layers.clear()
+                elif op == "remove":
+                    self.layers = [l for l in self.layers if l.id != cmd.get("layer")]
+                elif op == "brightness":
+                    self.brightness = _clamp(cmd.get("value", 255))
+                elif op in ("fill", "flash", "sweep", "pixels", "calibrate"):
+                    layer = self._layer(op, cmd, t)
+                    if layer:
+                        if layer.id:
+                            self.layers = [l for l in self.layers if l.id != layer.id]
+                        self.layers.append(layer)
+                else:
+                    _LOGGER.debug("DDC Darts: unbekannter Lichtbefehl %s", op)
+            except Exception as err:  # ein kaputter Befehl stoppt die anderen nicht
+                _LOGGER.warning("DDC Darts: Lichtbefehl %s fehlerhaft: %s", op, err)
+        if go_idle:
+            await self.release()
+        else:
+            await self._push()
+
+    def _seg(self, start: int, stop: int, rev: bool, color: RGB, fx: int = FX_SOLID, sx: int = 128, ix: int = 128) -> dict:
+        return {
+            "start": start, "stop": stop, "grp": 1, "spc": 0, "of": 0, "on": True, "frz": False, "bri": 255,
+            "col": [list(color), [0, 0, 0], [0, 0, 0]], "fx": fx, "sx": sx, "ix": ix, "pal": PAL_COLOR1,
+            "rev": rev, "mi": False, "sel": False, "n": "DDC",
+        }
+
+    def _layer(self, op: str, cmd: dict, t: float) -> _Layer | None:
+        if op == "calibrate":
+            segs = [self._pixels_seg(self.board.calibration())]
+            return _Layer({"layer": "calibrate"}, t, t + 60.0, segs)
+        if op == "pixels":
+            start = int(cmd.get("start", 0))
+            pix = [(start + i, to_rgb(c)) for i, c in enumerate(cmd.get("colors", []))]
+            ms = cmd.get("ms")
+            return _Layer(cmd, t, t + ms / 1000.0 if ms else None, [self._pixels_seg(pix)]) if pix else None
+
+        color = to_rgb(cmd["color"])
+        runs = self.board.resolve_runs(cmd.get("target"))
+        if not runs:
+            return None
+        segs: list[dict] = []
+        end: float | None = None
+        if op == "fill":
+            segs = [self._seg(a, b, rev, color) for a, b, rev in runs]
+            if cmd.get("ms"):
+                end = t + cmd["ms"] / 1000.0
+        elif op == "flash":
+            on, off, times = cmd.get("on", 150), cmd.get("off", 150), cmd.get("times", 2)
+            sx, ix = blink_params(on, off)
+            segs = [self._seg(a, b, rev, color, FX_BLINK, sx, ix) for a, b, rev in runs]
+            end = t + times * (on + off) / 1000.0
+        elif op == "sweep":
+            ms, width = cmd.get("ms", 1000), cmd.get("width", 3)
+            passes = cmd.get("repeat", 1) * (2 if cmd.get("bounce") else 1)
+            end = t + passes * ms / 1000.0
+            for a, b, rev in runs:
+                if cmd.get("bounce"):
+                    sx, ix = scan_params(ms, width, b - a)
+                    segs.append(self._seg(a, b, rev, color, FX_SCAN, sx, ix))
+                else:
+                    # Schweif: breiter = langsamer ausblenden
+                    segs.append(self._seg(a, b, rev, color, FX_LIGHTHOUSE, lighthouse_speed(ms), _clamp(255 - 12 * width, 30, 250)))
+        return _Layer(cmd, t, end, segs)
+
+    def _pixels_seg(self, pix: list[tuple[int, RGB]]) -> dict:
+        lo = min(l for l, _ in pix)
+        hi = max(l for l, _ in pix) + 1
+        cols = ["000000"] * (hi - lo)
+        for led, c in pix:
+            cols[led - lo] = _hex(c)
+        seg = self._seg(lo, hi, False, (0, 0, 0))
+        seg["i"] = cols
+        seg["frz"] = True
+        return seg
+
+    # ── an WLED ──────────────────────────────────────────────────────────────────────
+
+    async def _push(self) -> None:
+        async with self._lock:
+            now = self._clock()
+            self.layers = [l for l in self.layers if l.end is None or l.end > now]
+            if not self.active:
+                try:
+                    self._saved = await self._get_state()
+                except Exception as err:
+                    _LOGGER.warning("DDC Darts: Zustand des Bands nicht lesbar: %s", err)
+                    self._saved = None
+                # Steht noch ein DDC-Zustand (z. B. nach Neustart von HA mitten im Spiel), ist das
+                # nicht der Zustand „vorher“ — dann beim Freigeben nur die DDC-Segmente entfernen.
+                if self._saved and any(str(s.get("n") or "").startswith("DDC") for s in self._saved.get("seg") or []):
+                    self._saved = None
+                self.active = True
+            segs = [{"id": 0, **self._seg(0, self.board.led_count, False, (0, 0, 0)), "n": "DDC Hintergrund"}]
+            for layer in self.layers:
+                segs.extend(layer.segs)
+            if len(segs) > MAX_SEGMENTS:
+                # Zu viele Bereiche: die ältesten Ebenen fallen weg (Hintergrund bleibt).
+                segs = segs[:1] + segs[-(MAX_SEGMENTS - 1):]
+            body_segs = [{**s, "id": i} for i, s in enumerate(segs)]
+            body_segs += [{"id": i, "stop": 0} for i in range(len(segs), max(self._sent_segments, len(segs)))]
+            self._sent_segments = len(segs)
+            body: dict = {"on": True, "tt": 0, "seg": body_segs}
+            if self.brightness is not None:
+                body["bri"] = self.brightness
+            await self._post(body)
+        self._schedule()
+
+    def _schedule(self) -> None:
+        if self._timer and not self._timer.done() and self._timer is not asyncio.current_task():
+            self._timer.cancel()
+        ends = [l.end for l in self.layers if l.end is not None]
+        idle_at = self._last_cmd + AUTO_IDLE_S
+        nxt = min(ends + [idle_at])
+        self._timer = asyncio.get_running_loop().create_task(self._wake(nxt))
+
+    async def _wake(self, at: float) -> None:
+        try:
+            await asyncio.sleep(max(0.0, at - self._clock()))
+            if not self.active:
+                return
+            if self._clock() - self._last_cmd >= AUTO_IDLE_S:
+                _LOGGER.info("DDC Darts: lange kein Lichtbefehl — Ruhezustand")
+                await self.release()
+            else:
+                await self._push()
+        except asyncio.CancelledError:
+            pass
+        except Exception as err:
+            _LOGGER.warning("DDC Darts: Band-Aktualisierung fehlgeschlagen: %s", err)
+
+    async def release(self) -> None:
+        """DDC gibt das Band frei: Ruhe-Preset laden, sonst den Zustand von vorher wiederherstellen."""
+        if self._timer and not self._timer.done() and self._timer is not asyncio.current_task():
+            self._timer.cancel()
+        self._timer = None
+        self.layers.clear()
+        if not self.active:
+            if self.idle_preset > 0:
+                await self._post({"ps": self.idle_preset})
+            return
+        self.active = False
+        async with self._lock:
+            if self.idle_preset > 0:
+                body: dict = {"ps": self.idle_preset}
+            elif self._saved and isinstance(self._saved.get("seg"), list):
+                old = [{k: s[k] for k in _COPY_KEYS if k in s} for s in self._saved["seg"]]
+                old += [{"id": i, "stop": 0} for i in range(len(old), self._sent_segments)]
+                body = {"on": self._saved.get("on", True), "bri": self._saved.get("bri", 128), "tt": 0, "seg": old}
+            else:
+                # Kein Preset und kein Zustand von vorher: ein Segment übers Band, Band aus.
+                seg0 = {"id": 0, "start": 0, "stop": self.board.led_count, "n": "Band", "fx": 0, "frz": False}
+                body = {"on": False, "seg": [seg0] + [{"id": i, "stop": 0} for i in range(1, self._sent_segments)]}
+            self._sent_segments = 0
+            await self._post(body)
+
+    async def stop(self) -> None:
+        if self._timer and not self._timer.done():
+            self._timer.cancel()
+        self._timer = None

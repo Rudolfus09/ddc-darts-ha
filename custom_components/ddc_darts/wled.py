@@ -118,6 +118,14 @@ class WledClient:
         board.source = "aktueller Zustand"
         return board
 
+    async def get_state(self) -> dict:
+        async with self._session.get(f"{self.base}/json/state", timeout=_timeout()) as resp:
+            return await resp.json(content_type=None)
+
+    async def post_state(self, body: dict) -> None:
+        async with self._session.post(f"{self.base}/json/state", json=body, timeout=_timeout()) as resp:
+            await resp.read()
+
     async def idle(self, preset: int) -> None:
         """Echtzeit beenden; mit Preset > 0 dieses laden."""
         body: dict = {"live": False}

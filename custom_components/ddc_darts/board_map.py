@@ -132,6 +132,13 @@ class BoardMap:
             return self.range_leds(a, b)
         return []
 
+    def resolve_runs(self, target: dict | None) -> list[tuple[int, int, bool]]:
+        """Ziel als zusammenhängende LED-Bereiche (Start, Ende, rückwärts) im Uhrzeigersinn —
+        so lassen sie sich als WLED-Segmente anlegen. Das ganze Band ist ein Bereich."""
+        if (target or {}).get("all"):
+            return [(self.ring_start, self.ring_end, self.direction == -1)]
+        return runs(self.resolve(target))
+
     def calibration(self) -> list[tuple[int, tuple[int, int, int]]]:
         """Felder abwechselnd rot/grün, die 20 blau, ihre Mitte weiß."""
         out: list[tuple[int, tuple[int, int, int]]] = []
@@ -152,3 +159,21 @@ class BoardMap:
             "angle_offset": self.angle_offset,
             "source": self.source,
         }
+
+
+def runs(leds: list[int]) -> list[tuple[int, int, bool]]:
+    """LED-Liste in zusammenhängende Bereiche teilen: (Start, Ende exklusiv, rückwärts)."""
+    out: list[tuple[int, int, bool]] = []
+    i = 0
+    while i < len(leds):
+        j, step = i, 0
+        while j + 1 < len(leds):
+            d = leds[j + 1] - leds[j]
+            if d in (1, -1) and (step == 0 or d == step):
+                step, j = d, j + 1
+            else:
+                break
+        a, b = leds[i], leds[j]
+        out.append((min(a, b), max(a, b) + 1, step == -1))
+        i = j + 1
+    return out
