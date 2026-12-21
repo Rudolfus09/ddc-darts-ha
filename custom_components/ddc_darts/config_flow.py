@@ -2,7 +2,7 @@ import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
-from .const import DOMAIN, DEFAULT_API_URL, CONF_TOKEN, CONF_LIGHTS
+from .const import DOMAIN, DEFAULT_API_URL, VERSION as INTEGRATION_VERSION, CONF_TOKEN, CONF_LIGHTS, CONF_WLED_HOST, CONF_IDLE_PRESET, CONF_ANGLE_OFFSET
 
 
 class DDCDartsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -39,7 +39,7 @@ class DDCDartsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="lights",
             data_schema=vol.Schema({
-                vol.Required(CONF_LIGHTS): selector.EntitySelector(
+                vol.Optional(CONF_LIGHTS, default=[]): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="light", multiple=True)
                 ),
             }),
@@ -64,7 +64,7 @@ class DDCDartsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             async with aiohttp.ClientSession() as session:
                 await session.post(
                     f"{DEFAULT_API_URL}?action=ha_register&token={self._token}",
-                    json={"lights": lights, "version": "1.0.0"},
+                    json={"lights": lights, "version": INTEGRATION_VERSION},
                     timeout=aiohttp.ClientTimeout(total=10),
                 )
         except Exception:
@@ -87,8 +87,14 @@ class DDCDartsOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema({
-                vol.Required(CONF_LIGHTS, default=current.get(CONF_LIGHTS, [])): selector.EntitySelector(
+                vol.Optional(CONF_LIGHTS, default=current.get(CONF_LIGHTS, [])): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="light", multiple=True)
                 ),
+                # LED-Band an der Scheibe (WLED): IP oder Name im Heimnetz, leer = kein Band.
+                vol.Optional(CONF_WLED_HOST, default=current.get(CONF_WLED_HOST, "")): str,
+                # WLED-Preset außerhalb eines Spiels (0 = Band behält seinen letzten Zustand).
+                vol.Optional(CONF_IDLE_PRESET, default=current.get(CONF_IDLE_PRESET, 0)): vol.All(vol.Coerce(int), vol.Range(min=0, max=250)),
+                # Feinkorrektur, falls die Mitte der 20 nicht genau stimmt (Grad, + = im Uhrzeigersinn).
+                vol.Optional(CONF_ANGLE_OFFSET, default=current.get(CONF_ANGLE_OFFSET, 0.0)): vol.All(vol.Coerce(float), vol.Range(min=-30, max=30)),
             }),
         )

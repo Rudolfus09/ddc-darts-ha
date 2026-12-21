@@ -58,11 +58,11 @@ class DDRDartsConnectionSensor(CoordinatorEntity, SensorEntity):
             return "Unbekannt"
         if self.coordinator.data.get("error"):
             return "Fehler"
-        return "Verbunden"
+        return "Push verbunden" if getattr(self.coordinator, "push_connected", False) else "Verbunden"
 
     @property
     def icon(self):
         val = self.native_value
-        if val == "Verbunden":
+        if val in ("Verbunden", "Push verbunden"):
             return "mdi:dartboard"
         return "mdi:dartboard-variant"

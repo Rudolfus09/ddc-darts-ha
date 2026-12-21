@@ -29,8 +29,12 @@
       "init": {
         "title": "DDC Darts konfigurieren",
         "data": {
-          "lights": "Lichter"
-        }
+          "lights": "Lichter",
+          "wled_host": "LED-Band (WLED-Adresse)",
+          "idle_preset": "WLED-Preset außerhalb eines Spiels (0 = keins)",
+          "angle_offset": "Winkel-Korrektur in Grad"
+        },
+        "description": "LED-Band an der Scheibe (WLED): IP-Adresse eintragen, z. B. 192.168.1.50. Die Felder liest DDC aus den Segmentnamen im WLED (\"20\", \"3-Anfang\", \"3-Ende\" …)."
       }
     }
   }
