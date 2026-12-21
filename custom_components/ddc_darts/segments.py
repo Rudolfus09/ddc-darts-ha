@@ -20,6 +20,7 @@ from .board_map import BoardMap
 
 _LOGGER = logging.getLogger(__name__)
 
+MAX_COUNTED_FLASHES = 6
 FX_SOLID, FX_BLINK, FX_SCAN, FX_LIGHTHOUSE = 0, 1, 10, 41
 PAL_COLOR1 = 2  # Palette „* Color 1“: Effekte nehmen genau die Segmentfarbe
 MAX_SEGMENTS = 32
@@ -64,10 +65,15 @@ def scan_params(pass_ms: int, width: int, length: int) -> tuple[int, int]:
 
 
 class _Layer:
-    def __init__(self, cmd: dict, t: float, end: float | None, segs: list[dict]):
+    def __init__(self, cmd: dict, t: float, end: float | None, segs: list[dict], toggles: list[float] | None = None):
         self.id = cmd.get("layer")
         self.end = end
         self.segs = segs
+        # Zeitpunkte, an denen die Ebene aus-/wieder angeht (abgezähltes Blinken); anfangs an.
+        self.toggles = toggles or []
+
+    def visible(self, now: float) -> bool:
+        return sum(1 for x in self.toggles if x <= now) % 2 == 0
 
 
 class SegmentRenderer:
@@ -154,6 +160,18 @@ class SegmentRenderer:
                 end = t + cmd["ms"] / 1000.0
         elif op == "flash":
             on, off, times = cmd.get("on", 150), cmd.get("off", 150), cmd.get("times", 2)
+            if times <= MAX_COUNTED_FLASHES:
+                # Abgezählt selbst schalten: WLEDs „Blink“ hat keinen festen Startpunkt, dann blinkte
+                # es mal 2-, mal 3-mal (Test 2026-12-21). Ein POST dauert 30–100 ms — reicht dafür.
+                segs = [self._seg(a, b, rev, color) for a, b, rev in runs]
+                toggles: list[float] = []
+                for i in range(times):
+                    on_at = t + i * (on + off) / 1000.0
+                    toggles.append(on_at + on / 1000.0)
+                    if i < times - 1:
+                        toggles.append(on_at + (on + off) / 1000.0)
+                end = toggles[-1]
+                return _Layer(cmd, t, end, segs, toggles[:-1])
             sx, ix = blink_params(on, off)
             segs = [self._seg(a, b, rev, color, FX_BLINK, sx, ix) for a, b, rev in runs]
             end = t + times * (on + off) / 1000.0
@@ -211,7 +229,8 @@ class SegmentRenderer:
                 self.active = True
             segs = [{"id": 0, **self._seg(0, self.board.led_count, False, (0, 0, 0)), "n": "DDC Hintergrund"}]
             for layer in self.layers:
-                segs.extend(layer.segs)
+                if layer.visible(now):
+                    segs.extend(layer.segs)
             if len(segs) > MAX_SEGMENTS:
                 # Zu viele Bereiche: die ältesten Ebenen fallen weg (Hintergrund bleibt).
                 segs = segs[:1] + segs[-(MAX_SEGMENTS - 1):]
@@ -227,7 +246,9 @@ class SegmentRenderer:
     def _schedule(self) -> None:
         if self._timer and not self._timer.done() and self._timer is not asyncio.current_task():
             self._timer.cancel()
+        now = self._clock()
         ends = [l.end for l in self.layers if l.end is not None]
+        ends += [x for l in self.layers for x in l.toggles if x > now]
         idle_at = self._last_cmd + AUTO_IDLE_S
         nxt = min(ends + [idle_at])
         self._timer = asyncio.get_running_loop().create_task(self._wake(nxt))

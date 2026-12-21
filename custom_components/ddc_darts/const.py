@@ -1,5 +1,5 @@
 DOMAIN = "ddc_darts"
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 DEFAULT_API_URL = "https://darts-drinks.de/api.php"
 # Push-Kanal (App-Server): neue Ereignisse sofort, Lichtbefehle fürs LED-Band.
 STREAM_URL = "https://api.darts-drinks.de/v1/ha/stream"
