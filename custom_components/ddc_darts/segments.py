@@ -5,7 +5,8 @@ Integration legt nur pixelgenaue Bereiche als Segmente an:
   Segment 0     = Hintergrund über das ganze Band (dunkel, solange DDC das Band führt),
   Segment 1 …   = je Ebene ein oder mehrere Bereiche (höhere Nummer liegt oben).
 fill → „Solid“, flash → „Blink“, sweep → „Lighthouse“ (eine Richtung, im Kreis) bzw. „Scan“
-(bounce: hin und her), pixels/calibrate → einzelne LEDs („i“, eingefroren).
+(bounce: hin und her), pulse → „Breathe“, pixels/calibrate → gleichfarbige Bereiche.
+`delay` lässt eine Ebene später angehen, `fade` blendet sie am Ende aus (WLED-Übergang).
 Zeitlich begrenzte Ebenen entfernt ein Zeitgeber wieder.
 """
 
@@ -21,7 +22,9 @@ from .board_map import BoardMap
 _LOGGER = logging.getLogger(__name__)
 
 MAX_COUNTED_FLASHES = 6
-FX_SOLID, FX_BLINK, FX_SCAN, FX_LIGHTHOUSE = 0, 1, 10, 41
+FX_SOLID, FX_BLINK, FX_BREATHE, FX_SCAN, FX_LIGHTHOUSE = 0, 1, 2, 10, 41
+FLICKER_ON, FLICKER_OFF = 0.1, 0.08  # Aufflackern: Sekunden an/aus
+BREATHE_SPEED = 200  # ein Puls ≈ 1,9 s (gemessen, von Phil abgenommen 2026-12-22)
 PAL_COLOR1 = 2  # Palette „* Color 1“: Effekte nehmen genau die Segmentfarbe
 MAX_SEGMENTS = 32
 AUTO_IDLE_S = 15 * 60
@@ -64,16 +67,51 @@ def scan_params(pass_ms: int, width: int, length: int) -> tuple[int, int]:
     return sx, ix
 
 
+def lighthouse_round(sx: int) -> float:
+    """Tatsächliche Dauer einer Runde in ms (das Tempo hat nur 64 Stufen)."""
+    return 65536 / ((sx >> 2) + 1)
+
+
+BREATHE_MS = 65536 / ((BREATHE_SPEED >> 3) + 10)
+# Am hellsten ist WLEDs „Breathe“ bei 40 % des Takts (dunkel ab 80 %) — kurz davor einsteigen.
+BREATHE_START = round(BREATHE_MS * 0.4 - 120)
+
+
 class _Layer:
     def __init__(self, cmd: dict, t: float, end: float | None, segs: list[dict], toggles: list[float] | None = None):
         self.id = cmd.get("layer")
+        self.cmd = cmd
+        self.rise = cmd.get("rise", 0) / 1000.0  # langsam angehen (WLED-Übergang)
         self.end = end
         self.segs = segs
         # Zeitpunkte, an denen die Ebene aus-/wieder angeht (abgezähltes Blinken); anfangs an.
         self.toggles = toggles or []
+        self.start = t
+        # Ab hier blendet WLED die Ebene nach Schwarz aus (`fade` Sekunden bis `end`).
+        self.fade_at: float | None = None
+        self.fade = 0.0
+        self.fading = False
+        # Stand der WLED-Effektuhr (ms) beim Start — ohne ihn beginnt der Effekt irgendwo.
+        self.phase: int | None = None
+        self.started = False
+        # Zweiter Abschnitt derselben Ebene (Einhüllen: nach der Runde einfarbig), weich übergeblendet.
+        self.then_at: float | None = None
+        self.then_segs: list[dict] = []
+        self.then_phase: int | None = None
+        self.turned = False
 
     def visible(self, now: float) -> bool:
-        return sum(1 for x in self.toggles if x <= now) % 2 == 0
+        return now >= self.start and sum(1 for x in self.toggles if x <= now) % 2 == 0
+
+    def shift(self, seconds: float) -> None:
+        """Alles nach dem Start um die Sendezeit nach hinten schieben."""
+        for name in ("then_at", "fade_at", "end"):
+            if getattr(self, name) is not None:
+                setattr(self, name, getattr(self, name) + seconds)
+
+    def times(self) -> list[float]:
+        """Alle Zeitpunkte, an denen sich an der Ebene etwas ändert."""
+        return [x for x in (self.start, self.then_at, self.fade_at, self.end, *self.toggles) if x is not None]
 
 
 class SegmentRenderer:
@@ -93,6 +131,8 @@ class SegmentRenderer:
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task | None = None
         self._last_cmd = 0.0
+        self._idle_at: float | None = None
+        self._shown = 0.0  # Zeitpunkt des zuletzt gesendeten Stands
 
     def set_board(self, board: BoardMap) -> None:
         self.board = board
@@ -102,22 +142,32 @@ class SegmentRenderer:
     async def apply(self, cmds: list[dict]) -> None:
         t = self._clock()
         self._last_cmd = t
-        go_idle = False
+        go_idle = changed = False
         for cmd in cmds:
             op = cmd.get("op")
             try:
                 if op == "idle":
-                    go_idle = True
+                    if cmd.get("delay"):
+                        # Freigeben vormerken; ein schon vorgemerkter früherer Zeitpunkt gilt weiter.
+                        at = t + cmd["delay"] / 1000.0
+                        self._idle_at = min(self._idle_at, at) if self._idle_at is not None else at
+                    else:
+                        go_idle = True
                     continue
-                go_idle = False
+                if op != "brightness":
+                    # Neues Licht (z. B. Rematch) hebt ein vorgemerktes Freigeben auf.
+                    go_idle, changed, self._idle_at = False, True, None
                 if op == "clear":
                     self.layers.clear()
                 elif op == "remove":
                     self.layers = [l for l in self.layers if l.id != cmd.get("layer")]
                 elif op == "brightness":
                     self.brightness = _clamp(cmd.get("value", 255), 1, 255)
-                elif op in ("fill", "flash", "sweep", "pixels", "calibrate"):
-                    layer = self._layer(op, cmd, t)
+                elif op in ("fill", "flash", "sweep", "wrap", "pulse", "pixels", "calibrate"):
+                    # Dauerlicht, das schon genau so leuchtet, nicht neu beginnen (sonst blendet es wieder ein).
+                    if op == "fill" and cmd.get("layer") and any(l.end is None and {**l.cmd, "delay": 0} == {**cmd, "delay": 0} for l in self.layers):
+                        continue
+                    layer = self._timed(op, cmd, t)
                     if layer:
                         if layer.id:
                             self.layers = [l for l in self.layers if l.id != layer.id]
@@ -128,10 +178,14 @@ class SegmentRenderer:
                 _LOGGER.warning("DDC Darts: Lichtbefehl %s fehlerhaft: %s", op, err)
         if go_idle:
             await self.release()
-        elif all(c.get("op") == "brightness" for c in cmds):
+        elif not changed:
             # Nur Helligkeit: direkt setzen, ohne das Band zu übernehmen (Ruhelicht bleibt stehen).
-            if self.brightness is not None:
+            if self.brightness is not None and any(c.get("op") == "brightness" for c in cmds):
                 await self._post({"on": True, "bri": self.brightness})
+            if self.active:
+                self._schedule()
+            else:
+                self._idle_at = None  # Band gehört schon nicht mehr DDC
         else:
             await self._push()
 
@@ -141,6 +195,22 @@ class SegmentRenderer:
             "col": [list(color), [0, 0, 0], [0, 0, 0]], "fx": fx, "sx": sx, "ix": ix, "pal": PAL_COLOR1,
             "rev": rev, "mi": False, "sel": False, "n": "DDC",
         }
+
+    def _timed(self, op: str, cmd: dict, t: float) -> _Layer | None:
+        """Ebene mit `delay` (späterer Start) und `fade` (Ausblenden hinter dem Ende)."""
+        if cmd.get("after"):
+            # Erst wenn die genannte Ebene fertig ist (z. B. Spielerwechsel nach dem Leg-Gewinn).
+            t = max([t, *(l.end for l in self.layers if l.id == cmd["after"] and l.end is not None)])
+        t += cmd.get("delay", 0) / 1000.0
+        layer = self._layer(op, cmd, t)
+        if layer is None:
+            return None
+        layer.start = t
+        if cmd.get("fade") and layer.end is not None:
+            layer.fade = cmd["fade"] / 1000.0
+            layer.fade_at = layer.end
+            layer.end += layer.fade
+        return layer
 
     def _layer(self, op: str, cmd: dict, t: float) -> _Layer | None:
         if op == "calibrate":
@@ -158,10 +228,23 @@ class SegmentRenderer:
             return None
         segs: list[dict] = []
         end: float | None = None
+        phase: int | None = None
         if op == "fill":
-            segs = [self._seg(a, b, rev, color) for a, b, rev in runs]
+            # `level` (Prozent) über die Segment-Helligkeit: unabhängig von WLEDs Farb-Gamma, das dunkle Farbwerte fast auf 0 drückt.
+            bri = _clamp(cmd.get("level", 100) * 2.55, 1, 255)
+            segs = [{**self._seg(a, b, rev, color), "bri": bri} for a, b, rev in runs]
             if cmd.get("ms"):
                 end = t + cmd["ms"] / 1000.0
+            layer = _Layer(cmd, t, end, segs)
+            for i in range(cmd.get("flicker", 0)):
+                off_at = t + FLICKER_ON + i * (FLICKER_ON + FLICKER_OFF)
+                layer.toggles += [off_at, off_at + FLICKER_OFF]
+            return layer
+        elif op == "pulse":
+            segs = [self._seg(a, b, rev, color, FX_BREATHE, BREATHE_SPEED) for a, b, rev in runs]
+            if cmd.get("ms"):
+                end = t + cmd["ms"] / 1000.0
+            phase = BREATHE_START
         elif op == "flash":
             on, off, times = cmd.get("on", 150), cmd.get("off", 150), cmd.get("times", 2)
             if times <= MAX_COUNTED_FLASHES:
@@ -190,7 +273,51 @@ class SegmentRenderer:
                 else:
                     # Nur der Punkt (Phil, 2026-12-21); Schweif erst ab width > 3: breiter = langsamer ausblenden
                     segs.append(self._seg(a, b, rev, color, FX_LIGHTHOUSE, lighthouse_speed(ms), 255 if width <= 3 else _clamp(255 - 12 * (width - 3), 30, 254)))
-        return _Layer(cmd, t, end, segs)
+            if not cmd.get("bounce"):
+                # Eine volle Runde genau so lang, wie WLED sie wirklich braucht.
+                one = lighthouse_round(segs[0]["sx"])
+                end = t + passes * one / 1000.0
+                phase = self._sweep_phase(cmd.get("target"), runs, one)
+        elif op == "wrap":
+            # Punkt mit langem Schweif einmal durchs Ziel; der Schweif ist am Ende der Runde noch hell,
+            # dann alles einfarbig, `hold` ms halten (`fade` blendet danach aus).
+            segs = [self._seg(a, b, rev, color, FX_LIGHTHOUSE, lighthouse_speed(cmd.get("ms", 1500)), 0) for a, b, rev in runs]
+            one = lighthouse_round(segs[0]["sx"])
+            layer = _Layer(cmd, t, t + (one + cmd.get("hold", 600)) / 1000.0, segs)
+            # Nullpunkt per WLED-Versatz an die Mitte der 20 — über das Segmentende hinweg ließe Lighthouse
+            # ein paar LEDs aus.
+            led = self._sweep_start(cmd.get("target"))
+            if led is not None:
+                a, b, rev = runs[0]
+                segs[0]["of"] = (led - (b - 1 if rev else a)) % (b - a)
+            layer.phase = 0
+            layer.then_at = t + one / 1000.0
+            if cmd.get("pulse"):
+                # Statt einfarbig: `hold` ms pulsieren, aus dem vollen Licht heraus.
+                layer.then_segs = [self._seg(a, b, rev, color, FX_BREATHE, BREATHE_SPEED) for a, b, rev in runs]
+                layer.then_phase = BREATHE_START
+            else:
+                layer.then_segs = [self._seg(a, b, rev, color) for a, b, rev in runs]
+            return layer
+        layer = _Layer(cmd, t, end, segs)
+        layer.phase = phase
+        return layer
+
+    def _sweep_start(self, target) -> int | None:
+        """Mitte der 20, wenn das Ziel das ganze Band ist."""
+        if not (isinstance(target, dict) and target.get("all")) or 20 not in self.board.spans:
+            return None
+        leds = self.board.field_leds(20)
+        return leds[len(leds) // 2]
+
+    def _sweep_phase(self, target, runs: list[tuple[int, int, bool]], one: float) -> int:
+        """Rundum immer an der Mitte der 20 anfangen (Phil, 2026-12-22), sonst am Anfang des Ziels."""
+        led = self._sweep_start(target)
+        if led is None:
+            return 0
+        a, b, rev = runs[0]
+        i = b - 1 - led if rev else led - a
+        return round((i + 0.5) / (b - a) * one)
 
     def _pixels_segs(self, pix: list[tuple[int, RGB]]) -> list[dict]:
         """Einzelne LEDs als Segmente je gleichfarbigem Bereich (WLEDs „i“ fror schwarz ein, Test
@@ -218,7 +345,7 @@ class SegmentRenderer:
 
     async def _push(self) -> None:
         async with self._lock:
-            now = self._clock()
+            now = self._shown = self._clock()
             self.layers = [l for l in self.layers if l.end is None or l.end > now]
             if not self.active:
                 try:
@@ -232,29 +359,80 @@ class SegmentRenderer:
                     self._saved = None
                 self.active = True
             segs = [{"id": 0, **self._seg(0, self.board.led_count, False, (0, 0, 0)), "n": "DDC Hintergrund"}]
+            tt = 0
+            phase: int | None = None
+            turn_phase: int | None = None
+            fresh: list[int] = []
+            begun: list[_Layer] = []
+            rising: dict[int, list] = {}
+            rise = 0.0
             for layer in self.layers:
-                if layer.visible(now):
+                if not layer.visible(now):
+                    continue
+                if layer.fade_at is not None and now >= layer.fade_at:
+                    if not layer.fading:
+                        layer.fading = True
+                        tt = max(tt, round(layer.fade * 10))
+                    segs.extend({**s, "col": [[0, 0, 0]] * 3} for s in layer.then_segs or layer.segs)
+                elif layer.then_at is not None and now >= layer.then_at:
+                    if not layer.turned:
+                        layer.turned = True
+                        tt = max(tt, 3)
+                        turn_phase = layer.then_phase
+                    segs.extend(layer.then_segs)
+                else:
+                    if layer.phase is not None and not layer.started:
+                        begun.append(layer)
+                    if layer.then_at is not None:
+                        # Einhüllen: Alles darunter weglassen. Einfarbige Segmente zeichnen sich in WLED alle
+                        # 350 ms neu und löschten sonst den Schweif, der aus den Pixeln selbst entsteht.
+                        first = min(x["start"] for x in layer.segs)
+                        segs = [{**segs[0], "stop": first}] if first > 0 else []
+                    elif layer.rise and not layer.started:
+                        rise = max(rise, layer.rise)
+                        rising.update({len(segs) + i: s["col"] for i, s in enumerate(layer.segs)})
+                    if layer in begun:
+                        phase = layer.phase
+                        fresh += range(len(segs), len(segs) + len(layer.segs))
+                    layer.started = True
                     segs.extend(layer.segs)
             if len(segs) > MAX_SEGMENTS:
                 # Zu viele Bereiche: die ältesten Ebenen fallen weg (Hintergrund bleibt).
                 segs = segs[:1] + segs[-(MAX_SEGMENTS - 1):]
             body_segs = [{**s, "id": i} for i, s in enumerate(segs)]
+            for i in rising:
+                if i < len(body_segs):
+                    body_segs[i]["col"] = [[0, 0, 0]] * 3
             body_segs += [{"id": i, "stop": 0} for i in range(len(segs), max(self._sent_segments, len(segs)))]
             self._sent_segments = len(segs)
-            body: dict = {"on": True, "tt": 0, "seg": body_segs}
+            body: dict = {"on": True, "tt": tt, "seg": body_segs}
             if self.brightness is not None:
                 body["bri"] = self.brightness
+            if phase is not None:
+                # WLED merkt sich den Effektzustand einer Segmentnummer auch über das Löschen hinaus:
+                # erst schwarz und ohne Effekt, dann mit gestellter Effektuhr („tb“) starten.
+                blank = [{**s, "fx": FX_SOLID, "col": [[0, 0, 0]] * 3} if s["id"] in fresh and "fx" in s else s for s in body_segs]
+                await self._post({**body, "seg": blank})
+                body["tb"] = phase
+            elif turn_phase is not None:
+                body["tb"] = turn_phase
             await self._post(body)
+            if rising:
+                # Eigene Nachricht: Der Übergang gilt für alles, was sich in ihr ändert.
+                await self._post({"tt": round(rise * 10), "seg": [{"id": i, "col": c} for i, c in rising.items() if i < len(segs)]})
+            # Ab jetzt läuft der Effekt wirklich — die Zeit fürs Senden hinten anhängen, sonst fehlt das Rundenende.
+            for layer in begun:
+                layer.shift(self._clock() - layer.start)
         self._schedule()
 
     def _schedule(self) -> None:
         if self._timer and not self._timer.done() and self._timer is not asyncio.current_task():
             self._timer.cancel()
-        now = self._clock()
-        ends = [l.end for l in self.layers if l.end is not None]
-        ends += [x for l in self.layers for x in l.toggles if x > now]
-        idle_at = self._last_cmd + AUTO_IDLE_S
-        nxt = min(ends + [idle_at])
+        # Verpasste Zeitpunkte (langsames WLAN) sofort nachholen, nur schon gezeigte auslassen.
+        ends = [x for l in self.layers for x in l.times() if x > self._shown]
+        if self._idle_at is not None:
+            ends.append(self._idle_at)
+        nxt = min(ends + [self._last_cmd + AUTO_IDLE_S])
         self._timer = asyncio.get_running_loop().create_task(self._wake(nxt))
 
     async def _wake(self, at: float) -> None:
@@ -262,7 +440,9 @@ class SegmentRenderer:
             await asyncio.sleep(max(0.0, at - self._clock()))
             if not self.active:
                 return
-            if self._clock() - self._last_cmd >= AUTO_IDLE_S:
+            if self._idle_at is not None and self._clock() >= self._idle_at:
+                await self.release()
+            elif self._clock() - self._last_cmd >= AUTO_IDLE_S:
                 _LOGGER.info("DDC Darts: lange kein Lichtbefehl — Ruhezustand")
                 await self.release()
             else:
@@ -277,6 +457,7 @@ class SegmentRenderer:
         if self._timer and not self._timer.done() and self._timer is not asyncio.current_task():
             self._timer.cancel()
         self._timer = None
+        self._idle_at = None
         self.layers.clear()
         if not self.active:
             if self.idle_preset > 0:
