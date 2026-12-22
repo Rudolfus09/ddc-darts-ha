@@ -6,7 +6,7 @@
   "documentation": "https://darts-drinks.de",
   "integration_type": "service",
   "iot_class": "cloud_push",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "requirements": [
     "aiohttp>=3.8.0"
   ]

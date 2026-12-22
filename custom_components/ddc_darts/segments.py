@@ -474,8 +474,9 @@ class SegmentRenderer:
             body_segs += [{"id": i, "stop": 0} for i in range(len(segs), max(self._sent_segments, len(segs)))]
             self._sent_segments = len(segs)
             body: dict = {"on": True, "tt": tt, "seg": body_segs}
-            if self.brightness is not None:
-                body["bri"] = self.brightness
+            # Spiellicht mit voller Helligkeit (Phil, 2026-12-22), sofern nichts anderes eingestellt ist; das Ruhe-Preset
+            # bringt beim Freigeben seine eigene wieder mit.
+            body["bri"] = 255 if self.brightness is None else self.brightness
             if phase is not None:
                 # WLED merkt sich den Effektzustand einer Segmentnummer auch über das Löschen hinaus:
                 # erst schwarz und ohne Effekt, dann mit gestellter Effektuhr („tb“) starten.
