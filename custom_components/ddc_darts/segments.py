@@ -5,7 +5,7 @@ Integration legt nur pixelgenaue Bereiche als Segmente an:
   Segment 0     = Hintergrund über das ganze Band (dunkel, solange DDC das Band führt),
   Segment 1 …   = je Ebene ein oder mehrere Bereiche (höhere Nummer liegt oben).
 fill → „Solid“, flash → „Blink“, sweep → „Lighthouse“ (eine Richtung, im Kreis) bzw. „Scan“
-(bounce: hin und her), pulse → „Breathe“, pixels/calibrate → gleichfarbige Bereiche.
+(bounce: hin und her), pulse → „Breathe“, fill mit `shimmer` → „Running“, pixels/calibrate → gleichfarbige Bereiche.
 `delay` lässt eine Ebene später angehen, `fade` blendet sie am Ende aus (WLED-Übergang).
 Zeitlich begrenzte Ebenen entfernt ein Zeitgeber wieder.
 """
@@ -22,10 +22,11 @@ from .board_map import ORDER, BoardMap
 _LOGGER = logging.getLogger(__name__)
 
 MAX_COUNTED_FLASHES = 6
-FX_SOLID, FX_BLINK, FX_BREATHE, FX_WIPE, FX_RAINBOW, FX_SCAN, FX_LIGHTHOUSE = 0, 1, 2, 3, 9, 10, 41
+FX_SOLID, FX_BLINK, FX_BREATHE, FX_WIPE, FX_RAINBOW, FX_SCAN, FX_RUNNING, FX_LIGHTHOUSE = 0, 1, 2, 3, 9, 10, 15, 41
 PAL_RAINBOW = 11
 FLICKER_ON, FLICKER_OFF = 0.1, 0.08  # Aufflackern: Sekunden an/aus
 BREATHE_SPEED = 200  # ein Puls ≈ 1,9 s (gemessen, von Phil abgenommen 2026-12-22)
+SHIMMER_SPEED, SHIMMER_WIDTH = 70, 34  # ein Glanz je Feld, wandert in knapp 2 s durch (von Phil abgenommen 2026-12-28)
 PAL_COLOR1 = 2  # Palette „* Color 1“: Effekte nehmen genau die Segmentfarbe
 MAX_SEGMENTS = 32
 AUTO_IDLE_S = 15 * 60
@@ -83,6 +84,11 @@ def wipe_fill(sx: int) -> float:
     return (750 + (255 - sx) * 150) / 2
 
 
+def breathe_speed(period_ms: int) -> int:
+    """WLED „Breathe“: ein Atemzug dauert 65536 / ((Tempo >> 3) + 10) ms, höchstens gut 6,5 s."""
+    return _clamp(8 * round(65536 / max(1, period_ms) - 10))
+
+
 BREATHE_MS = 65536 / ((BREATHE_SPEED >> 3) + 10)
 # Am hellsten ist WLEDs „Breathe“ bei 40 % des Takts (dunkel ab 80 %) — kurz davor einsteigen.
 BREATHE_START = round(BREATHE_MS * 0.4 - 120)
@@ -92,6 +98,13 @@ def _rainbow(s: dict) -> dict:
     """Segment in Regenbogenfarben: einfarbig → „Rainbow“ (ein Regenbogen übers Ziel, wandert langsam), sonst Palette."""
     solid = {"fx": FX_RAINBOW, "sx": 60, "ix": 128} if s["fx"] == FX_SOLID else {}
     return {**s, **solid, "pal": PAL_RAINBOW}
+
+
+def _shimmer(s: dict) -> dict:
+    """Heller Glanz wandert durchs Segment („Running“), dazwischen ein dunklerer, satterer Ton der Farbe."""
+    color = s["col"][0]
+    dark = [round(c * (0.59 if c == max(color) else 0.45)) for c in color]
+    return {**s, "fx": FX_RUNNING, "sx": SHIMMER_SPEED, "ix": SHIMMER_WIDTH, "col": [color, dark, [0, 0, 0]]}
 
 
 def _what(cmd: dict) -> dict:
@@ -266,6 +279,8 @@ class SegmentRenderer:
         phase: int | None = None
         if op == "fill":
             segs = [{**self._seg(a, b, rev, color), "bri": bri} for a, b, rev in runs]
+            if cmd.get("shimmer") and not cmd.get("rainbow"):
+                segs = [_shimmer(s) for s in segs]
             if cmd.get("ms"):
                 end = t + cmd["ms"] / 1000.0
             layer = _Layer(cmd, t, end, segs)
@@ -274,10 +289,12 @@ class SegmentRenderer:
                 layer.toggles += [off_at, off_at + FLICKER_OFF]
             return layer
         elif op == "pulse":
-            segs = [{**self._seg(a, b, rev, color, FX_BREATHE, BREATHE_SPEED), "bri": bri} for a, b, rev in runs]
+            speed = breathe_speed(cmd["period"]) if cmd.get("period") else BREATHE_SPEED
+            segs = [{**self._seg(a, b, rev, color, FX_BREATHE, speed), "bri": bri} for a, b, rev in runs]
             if cmd.get("ms"):
                 end = t + cmd["ms"] / 1000.0
-            phase = BREATHE_START
+            # Blendet es ein (`rise`), braucht es keinen festen Anfang — die Effektuhr zu stellen brächte andere Effekte zum Springen.
+            phase = None if cmd.get("rise") else BREATHE_START
         elif op == "flash":
             on, off, times = cmd.get("on", 150), cmd.get("off", 150), cmd.get("times", 2)
             if times <= MAX_COUNTED_FLASHES:
