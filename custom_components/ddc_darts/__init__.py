@@ -17,6 +17,7 @@ from .band import Band
 from .wled import clean_host
 from .coordinator import DDRDartsCoordinator
 from .light_controller import LightController
+from .room import RoomLight
 from .stream import StreamClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = DDRDartsCoordinator(hass, token)
     controller = LightController(hass, lights)
+    room = RoomLight(hass, lights)
 
     # LED-Band an der Scheibe (WLED), optional.
     host = clean_host(entry.options.get(CONF_WLED_HOST) or "")
@@ -46,6 +48,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             effect = event.get("effect", {})
             rgb = event.get("rgb")
             effect_type = effect.get("effect_type", "solid")
+            if room.active:
+                continue  # Siegerehrung läuft: die Lampen gehören ihr
             if effect_type == "off" or rgb or effect.get("color_sequence"):
                 _LOGGER.info("DDC Darts event: %s by %s → %s", event.get("event_type"), event.get("player"), effect_type)
                 hass.async_create_task(controller.execute_effect(rgb, effect))
@@ -69,6 +73,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         elif event == "poll":
             # Nicht abwarten: Lichtbefehle dahinter sollen nicht auf die Website warten.
             hass.async_create_task(coordinator.async_refresh())
+        elif event == "room":
+            # Nicht abwarten: Merken der Szene soll das Band nicht aufhalten (Reihenfolge sichert room.py).
+            hass.async_create_task(room.run(payload.get("cmds") or []))
         elif event == "light":
             if band is None:
                 _LOGGER.debug("DDC Darts: Lichtbefehl, aber kein LED-Band eingerichtet")
@@ -85,6 +92,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "coordinator": coordinator,
         "controller": controller,
         "band": band,
+        "room": room,
         "stream": stream,
     }
 
@@ -106,6 +114,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         data = hass.data[DOMAIN].pop(entry.entry_id, None) or {}
         if data.get("stream"):
             await data["stream"].stop()
+        if data.get("room"):
+            await data["room"].close()
         if data.get("band"):
             await data["band"].close()
     return unload_ok

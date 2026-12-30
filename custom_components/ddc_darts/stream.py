@@ -1,7 +1,7 @@
 """Push-Kanal zum DDC-App-Server (Server-Sent Events, GET /v1/ha/stream).
 
 Ereignisse: `hello` (verbunden), `poll` (neues Ereignis bei der Website abholen),
-`light` (Lichtbefehle fürs Band). Bei Abbruch neu verbinden (2 s, dann bis 60 s).
+`light` (Lichtbefehle fürs Band), `room` (Raumlicht der Siegerehrung). Bei Abbruch neu verbinden (2 s, dann bis 60 s).
 """
 
 from __future__ import annotations
